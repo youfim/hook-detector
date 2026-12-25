@@ -6,6 +6,7 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 
 #include "hook_detector/core/types.h"
@@ -39,6 +40,7 @@ void print_usage(const char* exe_name) {
     std::cout << "  --all-modules            Target all loaded modules without exception\n";
     std::cout << "  --no-system              Exclude Windows system modules (ntdll, kernel32, user32, etc.)\n";
     std::cout << "  --json <file_path>       Export scan results to JSON file\n";
+    std::cout << "  --self-test              Run built-in scanner verification against current process\n";
     std::cout << "  --help, -h               Display this help message\n\n";
 }
 
@@ -149,6 +151,150 @@ bool is_targeted_module(const hook_detector::core::ModuleInfo& mod,
 
 }
 
+int run_self_test() {
+    std::cout << "[*] Running built-in self-test against PID " << GetCurrentProcessId() << "...\n";
+
+    hook_detector::core::ProcessTarget self;
+    if (!self.attach_by_pid(GetCurrentProcessId())) {
+        std::cerr << "[-] FAIL: Could not attach to current process.\n";
+        return 1;
+    }
+
+    int failures = 0;
+
+    // 1. Inline hook scanner check (clean baseline -> synthetic mov rax; jmp rax)
+    {
+        void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!page) {
+            std::cerr << "[-] FAIL: VirtualAlloc failed for inline hook self-test.\n";
+            ++failures;
+        } else {
+            const std::vector<uint8_t> clean_prologue = {
+                0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+                0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xC3
+            };
+            std::memcpy(page, clean_prologue.data(), clean_prologue.size());
+
+            const uintptr_t func_addr = reinterpret_cast<uintptr_t>(page);
+            const auto baseline = hook_detector::scanners::InlineHookScanner::check_function(
+                self, func_addr, clean_prologue, clean_prologue.size());
+            if (baseline.is_hooked) {
+                std::cerr << "[-] FAIL: InlineHookScanner reported false positive on clean prologue.\n";
+                ++failures;
+            }
+
+            uint8_t* dst = reinterpret_cast<uint8_t*>(page);
+            const uintptr_t fake_target = func_addr + 0x100;
+            dst[0] = 0x48;
+            dst[1] = 0xB8;
+            std::memcpy(dst + 2, &fake_target, sizeof(fake_target));
+            dst[10] = 0xFF;
+            dst[11] = 0xE0;
+
+            const auto hooked = hook_detector::scanners::InlineHookScanner::check_function(
+                self, func_addr, clean_prologue, clean_prologue.size());
+            if (!hooked.is_hooked) {
+                std::cerr << "[-] FAIL: InlineHookScanner missed synthetic mov rax; jmp rax detour.\n";
+                ++failures;
+            } else {
+                std::cout << "[+] PASS: InlineHookScanner (" << hooked.details << ")\n";
+            }
+
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    // 2. Hardware breakpoint scanner check (worker thread with DR0 enabled)
+    {
+        struct ThreadCtx {
+            HANDLE ready_event;
+            HANDLE stop_event;
+        };
+        ThreadCtx tctx{
+            CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            CreateEventW(nullptr, TRUE, FALSE, nullptr)
+        };
+        if (!tctx.ready_event || !tctx.stop_event) {
+            std::cerr << "[-] FAIL: CreateEventW failed for HWBP self-test.\n";
+            ++failures;
+        } else {
+            DWORD tid = 0;
+            HANDLE hThread = CreateThread(
+                nullptr, 0,
+                [](LPVOID param) -> DWORD {
+                    auto* c = static_cast<ThreadCtx*>(param);
+                    SetEvent(c->ready_event);
+                    WaitForSingleObject(c->stop_event, 5000);
+                    return 0;
+                },
+                &tctx, 0, &tid);
+
+            if (!hThread) {
+                std::cerr << "[-] FAIL: CreateThread failed for HWBP self-test.\n";
+                ++failures;
+            } else {
+                WaitForSingleObject(tctx.ready_event, 2000);
+                Sleep(20);
+
+                const uintptr_t sentinel_addr = reinterpret_cast<uintptr_t>(&tctx);
+                bool hwbp_armed = false;
+                if (SuspendThread(hThread) != static_cast<DWORD>(-1)) {
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    if (GetThreadContext(hThread, &ctx)) {
+                        ctx.Dr0 = static_cast<DWORD64>(sentinel_addr);
+                        ctx.Dr7 = 0x1;
+                        hwbp_armed = (SetThreadContext(hThread, &ctx) != FALSE);
+                    }
+                    ResumeThread(hThread);
+                }
+
+                if (!hwbp_armed) {
+                    std::cerr << "[-] FAIL: Could not arm DR0 on self-test worker thread.\n";
+                    ++failures;
+                } else {
+                    const auto entries = hook_detector::scanners::HwBreakpointScanner::scan_process(self);
+                    bool found = false;
+                    for (const auto& e : entries) {
+                        if (e.thread_id == tid && e.is_active && e.dr0 == sentinel_addr) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        std::cerr << "[-] FAIL: HwBreakpointScanner missed armed DR0 on thread " << tid << ".\n";
+                        ++failures;
+                    } else {
+                        std::cout << "[+] PASS: HwBreakpointScanner detected DR0 on thread " << tid << "\n";
+                    }
+
+                    if (SuspendThread(hThread) != static_cast<DWORD>(-1)) {
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                        ctx.Dr0 = 0;
+                        ctx.Dr7 = 0;
+                        SetThreadContext(hThread, &ctx);
+                        ResumeThread(hThread);
+                    }
+                }
+
+                SetEvent(tctx.stop_event);
+                WaitForSingleObject(hThread, 2000);
+                CloseHandle(hThread);
+            }
+        }
+        if (tctx.ready_event) CloseHandle(tctx.ready_event);
+        if (tctx.stop_event) CloseHandle(tctx.stop_event);
+    }
+
+    if (failures == 0) {
+        std::cout << "[+] Self-test completed: all checks passed.\n";
+        return 0;
+    }
+    std::cerr << "[-] Self-test completed with " << failures << " failure(s).\n";
+    return 1;
+}
+
 int main(int argc, char* argv[]) {
     print_banner();
 
@@ -181,6 +327,8 @@ int main(int argc, char* argv[]) {
             exclude_system = true;
         } else if (arg == "--json" && i + 1 < argc) {
             json_output_path = argv[++i];
+        } else if (arg == "--self-test") {
+            return run_self_test();
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
