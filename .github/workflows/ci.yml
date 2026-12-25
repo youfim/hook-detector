@@ -34,7 +34,11 @@ jobs:
           }
           & $exe --help
           if ($LASTEXITCODE -ne 0) {
-            throw "CLI smoke test failed with exit code $LASTEXITCODE"
+            throw "CLI --help smoke test failed with exit code $LASTEXITCODE"
+          }
+          & $exe --self-test
+          if ($LASTEXITCODE -ne 0) {
+            throw "Built-in --self-test failed with exit code $LASTEXITCODE"
           }
 
       - name: Upload artifact
