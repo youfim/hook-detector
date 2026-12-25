@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  build-windows:
+    name: Build & Smoke Test (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -S . -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Verify binary & CLI help
+        run: |
+          $exe = ".\bin\hook_detector.exe"
+          if (-not (Test-Path $exe)) {
+            $exe = ".\build\Release\hook_detector.exe"
+          }
+          if (-not (Test-Path $exe)) {
+            throw "hook_detector.exe not found after build"
+          }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "CLI smoke test failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hook-detector-windows-x64
+          path: |
+            bin/hook_detector.exe
+            build/Release/hook_detector.exe
+          if-no-files-found: error
